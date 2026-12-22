@@ -55,3 +55,5 @@ sources:
       play_sessions: data/play_sessions.csv
       transactions: data/transactions.csv
       releases: data/releases.csv
+
+published_to: "https://dbtcharts.com/pt1-02cl2/jaffle-games/"
