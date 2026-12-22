@@ -1,0 +1,136 @@
+title: Jaffle Games Leadership Report
+text: >
+  Aug 2025 to Jul 2026 (the partial August 2026 is left out of monthly charts).
+  Net revenue is gross less storefront fees, refunds and chargebacks, by UTC month.
+  Samples are small, so read rates as directional.
+source: games
+style:
+  formats: {day: "%b %d, %Y"}
+
+queries:
+  revenue:
+    sql: |
+      WITH t AS (
+        SELECT x.title_id, x.player_id,
+          timezone('UTC', timezone('America/New_York', CAST(x.transaction_at AS TIMESTAMP))) AS at_utc,
+          CASE WHEN s.sku_category = 'battle_pass' THEN 'Season pass'
+               WHEN s.sku_category IN ('cosmetic', 'currency_pack') THEN 'IAP'
+               WHEN s.sku_category = 'expansion' THEN 'DLC'
+               ELSE 'Premium' END AS stream,
+          (x.gross_amount_usd - x.platform_fee_usd)
+            * CASE WHEN x.transaction_type IN ('refund', 'chargeback') THEN -1 ELSE 1 END AS net_usd
+        FROM transactions x LEFT JOIN skus s USING (sku_id)
+      )
+      SELECT CAST(date_trunc('month', at_utc) AS DATE) AS month, title_name AS title, stream, player_id, net_usd
+      FROM t JOIN titles USING (title_id)
+      WHERE at_utc < TIMESTAMP '2026-08-01'
+  by_stream:
+    sql: SELECT month, stream, SUM(net_usd) AS net_revenue FROM {{ queries.revenue }} GROUP BY 1, 2 ORDER BY 1, 2
+    formats: {net_revenue: currency_whole}
+  by_title:
+    sql: SELECT month, title, SUM(net_usd) AS net_revenue FROM {{ queries.revenue }} GROUP BY 1, 2 ORDER BY 1, 2
+    formats: {net_revenue: currency_whole}
+  sessions:
+    sql: |
+      SELECT DISTINCT session_id, player_id, title_id, app_version, crashed_flag,
+        CAST(session_start_at AS TIMESTAMP) AS started_at
+      FROM play_sessions
+  mau:
+    sql: |
+      SELECT CAST(date_trunc('month', started_at) AS DATE) AS month, title_name AS title,
+        COUNT(DISTINCT player_id) AS active_players
+      FROM {{ queries.sessions }} JOIN titles USING (title_id)
+      WHERE started_at < TIMESTAMP '2026-08-01'
+      GROUP BY 1, 2 ORDER BY 1, 2
+  concentration:
+    sql: |
+      WITH p AS (
+        SELECT player_id, SUM(net_usd) AS spend FROM {{ queries.revenue }}
+        WHERE stream = 'IAP' GROUP BY 1 HAVING SUM(net_usd) > 0
+      ), r AS (
+        SELECT spend, ROW_NUMBER() OVER (ORDER BY spend DESC, player_id) AS n, COUNT(*) OVER () AS payers,
+          SUM(spend) OVER () AS total,
+          SUM(spend) OVER (ORDER BY spend DESC, player_id) AS running
+        FROM p
+      )
+      SELECT 100.0 * n / payers AS payer_pct, running / total AS revenue_share FROM r ORDER BY n
+    formats: {revenue_share: percent_whole}
+  retention:
+    sql: |
+      WITH p AS (
+        SELECT player_id, CAST(registered_at AS TIMESTAMP) AS reg,
+          CASE lower(replace(acquisition_channel, ' ', '_'))
+            WHEN 'organic' THEN 'Organic' WHEN 'paid_social' THEN 'Paid social' END AS channel
+        FROM players
+      ), d AS (SELECT * FROM (VALUES (7), (30), (90)) v(days))
+      SELECT 'Day ' || days AS horizon, channel,
+        AVG(CASE WHEN EXISTS (
+          SELECT 1 FROM {{ queries.sessions }} WHERE sessions.player_id = p.player_id
+            AND sessions.started_at >= p.reg + to_days(CAST(d.days AS INTEGER))
+        ) THEN 1.0 ELSE 0 END) AS retained,
+        COUNT(*) AS players
+      FROM p CROSS JOIN d
+      WHERE channel IS NOT NULL AND reg <= TIMESTAMP '2026-08-05' - to_days(CAST(d.days AS INTEGER))
+      GROUP BY days, channel ORDER BY days, channel
+    formats: {retained: percent_whole}
+  releases_health:
+    sql: |
+      SELECT title_name AS title, r.app_version AS version, CAST(CAST(r.released_at AS TIMESTAMP) AS DATE) AS released,
+        r.release_type AS type, COUNT(sessions.session_id) AS sessions, COUNT(DISTINCT sessions.player_id) AS players,
+        AVG(CASE WHEN sessions.session_id IS NULL THEN NULL WHEN sessions.crashed_flag THEN 1.0 ELSE 0 END) AS crash_rate
+      FROM releases r JOIN titles t USING (title_id)
+      LEFT JOIN {{ queries.sessions }} ON sessions.title_id = r.title_id AND sessions.app_version = r.app_version
+      GROUP BY ALL ORDER BY released DESC
+    formats: {crash_rate: percent_whole, released: day}
+
+charts:
+  stream_chart:
+    type: bar
+    title: Net Revenue by Stream
+    query: by_stream
+    x: month
+    y: net_revenue
+    color: stream
+  title_revenue:
+    type: table
+    title: Net Revenue by Title and Month
+    query: by_title
+    rows: [title]
+    columns: [month]
+    values: [net_revenue]
+  mau_chart:
+    type: line
+    title: Monthly Active Players by Title
+    query: mau
+    x: month
+    y: active_players
+    color: title
+  concentration_chart:
+    type: line
+    title: IAP Payer Concentration
+    subtitle: Cumulative share of net IAP revenue, biggest spenders first
+    query: concentration
+    x: payer_pct
+    y: revenue_share
+    x_label: Top % of payers
+  retention_chart:
+    type: bar
+    title: Retention by Acquisition Channel
+    subtitle: Share of players with a session on or after day N
+    query: retention
+    x: horizon
+    y: retained
+    color: channel
+    style: {stack: 'none'}
+  release_table:
+    type: table
+    title: Release Health
+    subtitle: Sessions and crash rate on each shipped version
+    query: releases_health
+
+rows:
+  - stream_chart
+  - title_revenue
+  - mau_chart
+  - cols: [concentration_chart, retention_chart]
+  - release_table
